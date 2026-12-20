@@ -6,18 +6,18 @@
     <description>Paywall-free macOS builds.</description>
     <language>en</language>
     <item>
-      <title>3.7.5</title>
-      <pubDate>Thu, 17 Dec 2026 12:55:36 GMT</pubDate>
-      <sparkle:version>3.7.5</sparkle:version>
-      <sparkle:shortVersionString>3.7.5</sparkle:shortVersionString>
+      <title>3.7.6</title>
+      <pubDate>Sun, 20 Dec 2026 14:29:12 GMT</pubDate>
+      <sparkle:version>3.7.6</sparkle:version>
+      <sparkle:shortVersionString>3.7.6</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/oenderg/grasp/releases/tag/v3.7.5</sparkle:releaseNotesLink>
-      <enclosure url="https://github.com/oenderg/grasp/releases/download/v3.7.5/Grasp-3.7.5.dmg"
-                 sparkle:version="3.7.5"
-                 sparkle:shortVersionString="3.7.5"
-                 length="50186670"
+      <sparkle:releaseNotesLink>https://github.com/oenderg/grasp/releases/tag/v3.7.6</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/oenderg/grasp/releases/download/v3.7.6/Grasp-3.7.6.dmg"
+                 sparkle:version="3.7.6"
+                 sparkle:shortVersionString="3.7.6"
+                 length="50393246"
                  type="application/octet-stream"
-                 sparkle:edSignature="BZCXVbf2PxOO+FYGSQuIwxDCaGKwf8y2rLfkuBPEuxJzoee03LqQweZBhzi46lXPlYbustCRP++L4vpAl2NoDQ==" />
+                 sparkle:edSignature="GRszSk0iu0Ok3rh7jhcaVvJxEhUASdJcNT+RHochFeW+vEeIaG2j1+A6f53HWI1fDef4uPS3crA+zkBNJ3PUCQ==" />
     </item>
   </channel>
 </rss>
