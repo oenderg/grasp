@@ -19,7 +19,7 @@ permissions:
   actions: write
 
 env:
-  UPSTREAM: ${{ vars.UPSTREAM_REPO }}
+  UPSTREAM: ${{ secrets.UPSTREAM_REPO }}
   GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -37,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
-          version=${tag#v}
+          version=${tag#[vV]}
           if [ "${{ inputs.force }}" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "found=false" >> "$GITHUB_OUTPUT"
             echo "already have $tag"

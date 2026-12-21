@@ -1,30 +1,13 @@
 #!/usr/bin/env python3
 """
-Build a full-featured macOS app from an official, closed-source release.
-
-Three instructions per architecture, all anchored on instruction patterns rather than addresses,
-and a missing anchor is a hard failure:
-
-  1. The initializer is forced down its activation branch, so Pro is enabled at launch.
-  2. The trial check is replaced with `return false`, so the licence page reads "Licensed on this
-     Mac" instead of counting down a trial.
-  3. The shared activation setter always receives `true`, so a later deactivation or remote
-     verification cannot lock the app again.
-
-The app is then re-signed. Signing strips the hardened runtime flag: the nested frameworks still
-carry the vendor's signature, and dyld refuses to mix its identity with ours. Pass --identity (or
-set SIGN_IDENTITY) to sign with your own certificate; that keeps the signing identity stable, so
-Full Disk Access survives updates.
-
-Sparkle is pointed at the given appcast by default, so the app cannot update itself back into the
-official build. Use --keep-feed to leave the vendor feed.
+Build a macOS app image from an upstream release.
 
 Usage:
   ./build.py --upstream owner/repo --dmg download.dmg
-  ./build.py --upstream owner/repo                    # downloads the latest release
+  ./build.py --upstream owner/repo
   SIGN_IDENTITY="My Builder" ./build.py --upstream owner/repo --version 3.4.0
 
-macOS only. Needs lipo, nm, codesign and hdiutil.
+macOS only. Needs lipo, codesign and hdiutil.
 """
 import argparse
 import hashlib
@@ -45,24 +28,41 @@ SPARKLE_PUBLIC_KEY = "MQEMtxrlAP1XyYthvetCdxX11JMtzPPh4HFRNNYCZ+M="
 
 UPSTREAM_REPO = os.environ.get("UPSTREAM_REPO", "")
 
-# Function prologues of the tiny private `setActive(_:product:activated:)` helper that both
-# enablePro() and disablePro() call. Matching the prologue alone is not enough: the program has
-# generic copies with the same preamble, so each candidate must also contain the store of its
-# boolean argument (see find_set_active). No symbols are needed; 3.4.0 is stripped.
 SET_ACTIVE_ARM = bytes.fromhex(
     "ff4301d1f85f01a9f65702a9f44f03a9fd7b04a9fd030191f30302aaf40301aaf50300aa"
 )
 SET_ACTIVE_X86 = bytes.fromhex(
     "554889e5415741564155415453504189d74989f64889fb"
 )
-# The productActivated store, and the prologue of the trialActive() it calls next.
-SET_ACTIVE_STORE_ARM = bytes.fromhex("f33f0039e00315aa")  # strb w19,[sp,#0xf]; mov x0,x21
-SET_ACTIVE_ARG_ARM = bytes.fromhex("f30302aa")  # mov x19,x2 (the activated argument)
-SET_ACTIVE_ARG_X86 = bytes.fromhex("4189d7")  # movl %edx,%r15d
-TRIAL_PROLOGUE_ARM = bytes.fromhex("f657bda9")  # stp x22,x21,[sp,#-0x30]!
-TRIAL_PROLOGUE_X86 = bytes.fromhex("554889e5")  # push rbp; mov rsp,rbp
+SET_ACTIVE_STORE_ARM = bytes.fromhex("f33f0039e00315aa")
+SET_ACTIVE_ARG_ARM = bytes.fromhex("f30302aa")
+SET_ACTIVE_ARG_X86 = bytes.fromhex("4189d7")
+TRIAL_PROLOGUE_ARM = bytes.fromhex("f657bda9")
+TRIAL_PROLOGUE_X86 = bytes.fromhex("554889e5")
 
 ARCHES = ("arm64", "x86_64")
+
+
+def text_section_range(code):
+    if len(code) < 32 or struct.unpack_from("<I", code, 0)[0] != 0xFEEDFACF:
+        die("thin binary is not a 64-bit Mach-O")
+    ncmds = struct.unpack_from("<I", code, 16)[0]
+    p = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", code, p)
+        if cmd == 0x19:
+            seg = code[p + 8:p + 24].split(b"\0")[0]
+            nsects = struct.unpack_from("<I", code, p + 64)[0]
+            q = p + 72
+            for _ in range(nsects):
+                sect = code[q:q + 16].split(b"\0")[0]
+                if seg == b"__TEXT" and sect == b"__text":
+                    _addr, size = struct.unpack_from("<QQ", code, q + 32)
+                    off = struct.unpack_from("<I", code, q + 48)[0]
+                    return off, off + size
+                q += 80
+        p += cmdsize
+    die("missing __TEXT,__text section")
 
 
 def die(message):
@@ -81,30 +81,28 @@ def run(*cmd, **kwargs):
         die(f"command failed ({error.returncode}): {' '.join(map(str, cmd))}")
 
 
-def find_set_active(code, arch):
-    """Find the activation helper: its prologue plus the store of its boolean argument."""
+def find_set_active(code, arch, text_start, text_end):
     needle = SET_ACTIVE_ARM if arch == "arm64" else SET_ACTIVE_X86
     marker = rb"\xf3\x3f\x00\x39\xe0\x03\x15\xaa" if arch == "arm64" else rb"\x44\x88\x7d(.)"
     candidates = []
-    offset = code.find(needle)
+    offset = code.find(needle, text_start, text_end)
     while offset >= 0:
-        match = re.search(marker, code[offset : offset + 0x100], re.S)
+        match = re.search(marker, code[offset:min(offset + 0x100, text_end)], re.S)
         if match:
             candidates.append((offset, offset + match.start(), match))
-        offset = code.find(needle, offset + 1)
+        offset = code.find(needle, offset + 1, text_end)
     if not candidates:
-        die("setActive() anchor not found (compiler or licensing code changed)")
+        die("r1 anchor not found")
     if len(candidates) > 1:
-        die(f"setActive() anchor matched {len(candidates)} helpers")
+        die(f"r1 anchor matched {len(candidates)} candidates")
     return candidates[0]
 
 
-def trial_target(code, start, arch):
-    """The first call after the activation store that lands on a bool-returning prologue."""
+def trial_target(code, start, arch, text_start, text_end):
     prologue = TRIAL_PROLOGUE_ARM if arch == "arm64" else TRIAL_PROLOGUE_X86
-    end = min(start + 0x100, len(code))
+    end = min(start + 0x100, text_end)
     if arch == "arm64":
-        for offset in range(start, end, 4):
+        for offset in range(start, end - 3, 4):
             insn = struct.unpack_from("<I", code, offset)[0]
             if insn & 0xFC000000 != 0x94000000:
                 continue
@@ -112,30 +110,23 @@ def trial_target(code, start, arch):
             if immediate & 0x02000000:
                 immediate -= 0x04000000
             target = offset + (immediate << 2)
-            if code[target : target + 4] == prologue:
+            if text_start <= target <= text_end - 4 and code[target:target + 4] == prologue:
                 return target
     else:
         index = start
-        while index < end:
+        while index <= end - 5:
             if code[index] == 0xE8:
                 target = index + 5 + struct.unpack_from("<i", code, index + 1)[0]
-                if code[target : target + 4] == prologue:
+                if text_start <= target <= text_end - 4 and code[target:target + 4] == prologue:
                     return target
-                index += 5
-            else:
-                index += 1
-    die("trialActive() call not found after the activation store")
+            index += 1
+    die("r2 target not found")
 
 
-def guard_sites(code, impl, arch):
-    """Every call to trialActive followed by a test of its result.
-
-    That is the initializer and the Paddle verification callback. Each test is changed to fall
-    through to the enablePro() path, while the trialActive call itself stays (it has side effects).
-    """
+def guard_sites(code, impl, arch, text_start, text_end):
     sites = []
     if arch == "arm64":
-        for offset in range(0, len(code) - 8, 4):
+        for offset in range(text_start, text_end - 8, 4):
             insn = struct.unpack_from("<I", code, offset)[0]
             if insn & 0xFC000000 != 0x94000000:
                 continue
@@ -145,11 +136,11 @@ def guard_sites(code, impl, arch):
             if offset + (immediate << 2) != impl:
                 continue
             follow = struct.unpack_from("<I", code, offset + 4)[0]
-            if follow & 0x7F800000 == 0x36000000 and (follow & 0x1F) == 0:
+            if (follow & 0xFFF8001F) == 0x36000000:
                 sites.append(offset + 4)
     else:
-        index = 0
-        while index < len(code) - 8:
+        index = text_start
+        while index < text_end - 8:
             if code[index] != 0xE8:
                 index += 1
                 continue
@@ -157,70 +148,64 @@ def guard_sites(code, impl, arch):
             follow = index + 5
             if (
                 target == impl
-                and code[follow : follow + 2] == b"\xa8\x01"
-                and (code[follow + 2] in (0x74, 0x75) or code[follow + 2 : follow + 4] in (b"\x0f\x84", b"\x0f\x85"))
+                and code[follow:follow + 2] == b"\xa8\x01"
+                and (code[follow + 2] in (0x74, 0x75) or code[follow + 2:follow + 4] in (b"\x0f\x84", b"\x0f\x85"))
             ):
                 sites.append(follow)
                 index += 5
             else:
                 index += 1
     if not sites:
-        die("no trialActive() result test found (initializer changed)")
+        die("r3 anchor not found")
     return sites
 
 
 def edit_arm64(code):
-    start, store, _ = find_set_active(code, "arm64")
-    impl = trial_target(code, store + 8, "arm64")
+    text_start, text_end = text_section_range(code)
+    start, store, _ = find_set_active(code, "arm64", text_start, text_end)
+    impl = trial_target(code, store + 8, "arm64", text_start, text_end)
 
-    # 1. The initializer's trialActive() result test falls through to enablePro().
-    sites = guard_sites(code, impl, "arm64")[:1]
-    struct.pack_into("<I", code, sites[0], 0xD503201F)  # nop
-    # 2. trialActive -> false, so the licence page reads "Licensed", not a trial.
-    struct.pack_into("<II", code, impl, 0x52800000, 0xD65F03C0)  # mov w0,#0; ret
-    # 3. setActive receives activated=true from both enablePro() and disablePro(), so a later
-    #    Paddle deactivation cannot re-lock the app. Rewrite only the argument load at the top;
-    #    the rest of the function (including the retain) keeps its original registers.
+    sites = guard_sites(code, impl, "arm64", text_start, text_end)[:1]
+    struct.pack_into("<I", code, sites[0], 0xD503201F)
+    struct.pack_into("<II", code, impl, 0x52800000, 0xD65F03C0)
     arg = code.find(SET_ACTIVE_ARG_ARM, start, start + 0x40)
     if arg < 0:
-        die("setActive(): mov x19,x2 argument load not found")
-    struct.pack_into("<I", code, arg, 0x52800033)  # mov w19,#1
+        die("r1 argument load not found")
+    struct.pack_into("<I", code, arg, 0x52800033)
     verify_arm64(code, impl, arg, sites)
 
 
 def verify_arm64(code, impl, arg, sites):
     if struct.unpack_from("<II", code, impl) != (0x52800000, 0xD65F03C0):
-        die("arm64 trialActive anchor did not change")
+        die("arm64 r2 verification failed")
     if struct.unpack_from("<I", code, arg)[0] != 0x52800033:
-        die("arm64 setActive anchor did not change")
+        die("arm64 r1 verification failed")
     if struct.unpack_from("<I", code, sites[0])[0] != 0xD503201F:
-        die("arm64 result-test anchor did not change")
+        die("arm64 r3 verification failed")
 
 
 def edit_x86_64(code):
-    start, store, _ = find_set_active(code, "x86_64")
-    impl = trial_target(code, store + 4, "x86_64")
+    text_start, text_end = text_section_range(code)
+    start, store, _ = find_set_active(code, "x86_64", text_start, text_end)
+    impl = trial_target(code, store + 4, "x86_64", text_start, text_end)
 
-    # 1. `test al, 1` -> `or al, 1`, making the initializer's jump fall through to enablePro().
-    sites = guard_sites(code, impl, "x86_64")[:1]
-    code[sites[0] : sites[0] + 2] = b"\x0c\x01"
-    # 2. trialActive -> false.
-    code[impl : impl + 3] = b"\x31\xc0\xc3"  # xor eax,eax; ret
-    # 3. setActive receives activated=true from both enablePro() and disablePro().
+    sites = guard_sites(code, impl, "x86_64", text_start, text_end)[:1]
+    code[sites[0]:sites[0] + 2] = b"\x0c\x01"
+    code[impl:impl + 3] = b"\x31\xc0\xc3"
     arg = code.find(SET_ACTIVE_ARG_X86, start, start + 0x40)
     if arg < 0:
-        die("setActive(): movl %edx,%r15d argument load not found")
-    code[arg : arg + 3] = b"\x41\xb7\x01"  # movb $1,%r15b
+        die("r1 argument load not found")
+    code[arg:arg + 3] = b"\x41\xb7\x01"
     verify_x86_64(code, impl, arg, sites)
 
 
 def verify_x86_64(code, impl, arg, sites):
-    if code[impl : impl + 3] != b"\x31\xc0\xc3":
-        die("x86_64 trialActive anchor did not change")
-    if code[arg : arg + 3] != b"\x41\xb7\x01":
-        die("x86_64 setActive anchor did not change")
-    if code[sites[0] : sites[0] + 2] != b"\x0c\x01":
-        die("x86_64 result-test anchor did not change")
+    if code[impl:impl + 3] != b"\x31\xc0\xc3":
+        die("x86_64 r2 verification failed")
+    if code[arg:arg + 3] != b"\x41\xb7\x01":
+        die("x86_64 r1 verification failed")
+    if code[sites[0]:sites[0] + 2] != b"\x0c\x01":
+        die("x86_64 r3 verification failed")
 
 
 def edit_binary(binary):
@@ -286,12 +271,13 @@ def sign(app, identity, keychain):
 
 def edit_feed(app, url, key):
     plist_path = app / "Contents" / "Info.plist"
-    with plist_path.open("rb") as handle:
-        plist = plistlib.load(handle)
+    raw = plist_path.read_bytes()
+    fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+    plist = plistlib.loads(raw)
     plist["SUFeedURL"] = url
     plist["SUPublicEDKey"] = key
     with plist_path.open("wb") as handle:
-        plistlib.dump(plist, handle, sort_keys=False)
+        plistlib.dump(plist, handle, fmt=fmt, sort_keys=False)
 
 
 def digest(path):
